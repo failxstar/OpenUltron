@@ -131,3 +131,12 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# ULTRON X: per-installation dependencies, private files and model weights
+/.cache/
+/models/
+/localx/private/
+/localx/test-output/
+/localx/workspace/
+/frontend/x/node_modules/
+/backup-shortcuts/
