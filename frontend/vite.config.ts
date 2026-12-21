@@ -1,4 +1,5 @@
 import path from 'path';
+import fs from 'node:fs';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
@@ -12,6 +13,9 @@ import { VitePWA } from 'vite-plugin-pwa';
 const apiTarget = process.env.OPENJARVIS_VITE_PROXY_TARGET
   || process.env.VITE_API_URL
   || 'http://localhost:8000';
+const visionDir = path.resolve(import.meta.dirname, 'node_modules/@mediapipe/tasks-vision');
+const visionFiles = ['LICENSE', 'NOTICE', 'vision_bundle.mjs',
+  ...fs.readdirSync(path.join(visionDir, 'wasm')).map(name => `wasm/${name}`)];
 
 export default defineConfig({
   resolve: {
@@ -20,6 +24,27 @@ export default defineConfig({
     },
   },
   plugins: [
+    {
+      name: 'offline-vision',
+      generateBundle() {
+        for (const file of visionFiles) {
+          this.emitFile({ type: 'asset', fileName: `vision-tracker/${file}`, source: fs.readFileSync(path.join(visionDir, file)) });
+        }
+      },
+      configureServer(server) {
+        // The sandboxed tracker has an opaque origin, so its own files need CORS in dev
+        // too (the FastAPI build serves them with it in production).
+        const models = ['gesture_recognizer.task', 'efficientdet_lite0.tflite'];
+        server.middlewares.use('/vision-tracker', (req, res, next) => {
+          const file = req.url?.slice(1) || '';
+          const packaged = visionFiles.includes(file);
+          if (!packaged && !models.includes(file)) return next();
+          res.setHeader('Access-Control-Allow-Origin', '*');
+          res.setHeader('Content-Type', file.endsWith('.wasm') ? 'application/wasm' : file.endsWith('.mjs') ? 'text/javascript' : 'application/octet-stream');
+          fs.createReadStream(path.join(packaged ? visionDir : path.resolve(import.meta.dirname, 'public/vision-tracker'), file)).pipe(res);
+        });
+      },
+    },
     react(),
     tailwindcss(),
     VitePWA({
@@ -38,7 +63,8 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
+        globIgnores: ['vision-tracker/**'],
+        navigateFallbackDenylist: [/^\/vision-tracker\//, /^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
       },
     }),
   ],

@@ -67,7 +67,7 @@ _HALLUCINATION = re.compile(
     r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
 )
 _STOP = re.compile(
-    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
+    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup|niruthu|nirutthu|podhum|pothum|நிறுத்து|போதும்|வேண்டாம்)[ .!?]*$", re.I
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
 _ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
@@ -75,9 +75,8 @@ _WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", r
 _WAKE_ANY = re.compile(
     r"\b" + _ULTRON + r"\b", re.I
 )  # detection: "Ultron" anywhere in the burst
-_STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
 _VIRTUAL = re.compile(
-    r"virtual|oculus|vad|stereo mix|sound mapper|hands-free|cable|voicemeeter", re.I
+    r"virtual|oculus|vad|stereo mix|sound mapper|cable|voicemeeter", re.I
 )
 
 
@@ -104,6 +103,12 @@ def load_env() -> None:
         "OMNIROUTE_SERVER_HOST": "127.0.0.1",
         "ULTRON_NUM_CTX": "8192",
         "ULTRON_NUM_GPU": "999",
+        "ULTRON_DESKTOP_SERVICE": "1",
+        "OLLAMA_HOST": "http://127.0.0.1:11434",
+        # Load the vision model in the background: the first look then takes
+        # seconds instead of the ~60 s cold load. 30m frees the GPU when idle.
+        "ULTRON_WARM_VISION": "1",
+        "ULTRON_VISION_KEEP": "30m",
         "UV_NO_SYNC": "1",
     }.items():
         os.environ.setdefault(k, v)
@@ -124,7 +129,7 @@ def _port_open(port: int) -> bool:
     # bound to either family. Vite (the HUD) binds IPv6 localhost only, so a
     # 127.0.0.1-only check would wrongly report it down and open a dead URL.
     try:
-        socket.create_connection(("localhost", port), 0.5).close()
+        socket.create_connection(("localhost", port), 0.12).close()
         return True
     except OSError:
         return False
@@ -144,13 +149,40 @@ def _is_ultron(port: int) -> bool:
 
 
 def _is_hud(port: int) -> bool:
+    return _hud_ok(f"http://localhost:{port}/ultron")
+
+
+def _hud_ok(url: str) -> bool:
+    if not _port_open(int(url.rsplit(":", 1)[1].split("/", 1)[0])):
+        return False
     try:
-        return (
-            "<title>Ultron</title>"
-            in httpx.get(f"http://localhost:{port}/", timeout=2).text
-        )
+        return "<title>Ultron</title>" in httpx.get(url, timeout=2, trust_env=False).text
     except httpx.HTTPError:
         return False
+
+
+def _static_hud() -> bool:
+    """True when the prebuilt HUD is on disk and FastAPI can serve it at /ultron."""
+    return (ROOT / "src" / "ultron" / "server" / "static" / "index.html").is_file()
+
+
+def _cloud_configured() -> bool:
+    """True when a cloud provider key is configured (otherwise local Ollama only)."""
+    try:
+        from ultron.server.ultron_brain import cloud_configured
+
+        return bool(cloud_configured())
+    except Exception:
+        return any(
+            os.environ.get(k, "").strip()
+            for k in (
+                "NVIDIA_API_KEY",
+                "OPENAI_API_KEY",
+                "GEMINI_API_KEY",
+                "OPENROUTER_API_KEY",
+                "ANTHROPIC_API_KEY",
+            )
+        )
 
 
 def _pick_port(first: int, ours, env: str) -> int:
@@ -175,11 +207,35 @@ def _uses_local_omniroute() -> bool:
     return url.hostname in ("127.0.0.1", "localhost", "::1") and url.port == 20128
 
 
+def ensure_ollama() -> None:
+    """Recover the local fallback without taking over a custom host."""
+    host = os.getenv("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+    if host not in ("http://localhost:11434", "http://127.0.0.1:11434"):
+        return
+    exe = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Ollama/ollama.exe"
+    if os.getenv("ULTRON_AUTO_OLLAMA", "1") == "0" or not exe.is_file() or _port_open(11434):
+        return
+    try:
+        subprocess.Popen(
+            [str(exe), "serve"], cwd=exe.parent, creationflags=NOWIN,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env={**os.environ, "OLLAMA_NO_CLOUD": "1", "OLLAMA_HOST": "127.0.0.1:11434"},
+        )
+        log.info("Started local Ollama")
+    except OSError:
+        log.warning("Could not launch local Ollama", exc_info=True)
+
+
 def ensure_services() -> None:
-    """Start OmniRoute and the Ultron server (hidden) unless already running."""
+    """Start the Ultron server (hidden), plus OmniRoute only when cloud keys exist.
+
+    With only the local Ollama model, OmniRoute and the Vite dev server are skipped:
+    FastAPI serves the prebuilt HUD itself, so startup is a single local process.
+    """
     global API, HUD, HUD_PORT
+    ensure_ollama()
     out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
-    if _uses_local_omniroute() and not _port_open(20128):
+    if _uses_local_omniroute() and _cloud_configured() and not _port_open(20128):
         omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
         log.info("Starting OmniRoute")
         _CHILDREN.append(
@@ -193,13 +249,18 @@ def ensure_services() -> None:
         )
     port = _api_port()
     API = f"http://127.0.0.1:{port}"
-    HUD_PORT = _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
-    HUD = f"http://localhost:{HUD_PORT}/ultron"
-    if (port, HUD_PORT) != (8000, 5173):
+    if _static_hud():
+        HUD_PORT = port
+        HUD = f"http://localhost:{port}/ultron"
+    else:
+        HUD_PORT = _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
+        HUD = f"http://localhost:{HUD_PORT}/ultron"
+    if (port, HUD_PORT) != (8000, 8000):
         log.info(
-            "Default ports are used by another app; Ultron uses API %d, HUD %d",
+            "Ultron uses API %d, HUD %d (static=%s)",
             port,
             HUD_PORT,
+            _static_hud(),
         )
     # The server runs straight from Ultron's own Python: `ultron gui` would start it
     # through `uv`, which isn't installed everywhere ("uv is required"), so the HUD
@@ -216,7 +277,7 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    if not _is_hud(HUD_PORT):
+    if not _static_hud() and not _is_hud(HUD_PORT):
         log.info("Starting Ultron HUD")
         _CHILDREN.append(
             subprocess.Popen(
@@ -236,10 +297,10 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    for _ in range(180):
-        if _port_open(20128) and _port_open(port):
+    for _ in range(480):
+        if _port_open(port):
             return
-        time.sleep(1)
+        time.sleep(0.25)
     log.warning("Services did not come up in time")
 
 
@@ -345,7 +406,7 @@ class Mouth:
 
     def __init__(self, settings: dict):
         self.s = settings
-        self.q: queue.Queue[tuple[int, str]] = queue.Queue()
+        self.q: queue.Queue[tuple[int, str, bool]] = queue.Queue()
         # Sentences are synthesized one ahead of playback, so there's no gap between them.
         self.ready: queue.Queue[tuple[int, str, object]] = queue.Queue()
         self.gen = 0
@@ -359,9 +420,11 @@ class Mouth:
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
-    def say(self, text: str) -> None:
-        if re.search(r"[a-z0-9]", text, re.I):
-            self.q.put((self.gen, text))
+    def say(self, text: str, *, private: bool = False) -> None:
+        from ultron.server import ultron_omni
+
+        if any(ch.isalnum() for ch in text):
+            self.q.put((self.gen, text, private or ultron_omni.offline()))
 
     def stop(self) -> None:
         import sounddevice as sd
@@ -397,12 +460,14 @@ class Mouth:
             pass
 
     def _synth(self) -> None:
+        from ultron.server import ultron_omni
+
         while True:
-            gen, text = self.q.get()
+            gen, text, private = self.q.get()
             if gen != self.gen:
                 continue
             audio = None
-            if not self.s["private_voice"]:
+            if not private and not self.s["private_voice"] and not ultron_omni.offline():
                 try:
                     audio = self._edge(text)
                 except Exception as exc:
@@ -466,9 +531,17 @@ class Brain:
     def __init__(self, mouth: Mouth):
         self.mouth = mouth
         self.history: list[dict] = []
+        self.private = False
 
     def ask(self, text: str, on_text=None) -> str:
-        self.history.append({"role": "user", "content": text})
+        from ultron.server import ultron_omni
+
+        private = ultron_omni.state()["local_only"]
+        if private != self.private:
+            self.history = []
+            self.private = private
+        history = self.history
+        history.append({"role": "user", "content": text})
         messages = [
             {"role": "system", "content": self.SYSTEM},
             {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
@@ -476,7 +549,7 @@ class Brain:
                 "role": "assistant",
                 "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
             },
-            *self.history[-12:],
+            *history[-12:],
         ]
         gen = self.mouth.gen
         full = pending = ""
@@ -484,8 +557,9 @@ class Brain:
             with httpx.stream(
                 "POST",
                 f"{API}/v1/ultron/reply/stream",
+                trust_env=False,
                 timeout=180,
-                json={"conversation_id": "desktop", "messages": messages},
+                json={"conversation_id": "desktop", "messages": messages, "local_only": private},
             ) as r:
                 r.raise_for_status()
                 for delta in r.iter_text():
@@ -494,16 +568,17 @@ class Brain:
                     full += delta
                     pending += delta
                     while m := re.match(r"^([\s\S]*?[.!?…।])(\s+)", pending):
-                        self.mouth.say(_persona(m.group(1)))
+                        self.mouth.say(_persona(m.group(1)), private=private)
                         pending = pending[m.end() :]
         except Exception as exc:
             log.warning("Brain request failed: %s", exc)
             full = full or "Sorry sir, I can't reach my brain right now."
             pending = pending or full
         if gen == self.mouth.gen:
-            self.mouth.say(_persona(pending))
+            self.mouth.say(_persona(pending), private=private)
         # History goes back to the cloud, so it keeps "my creator" (no name).
-        self.history.append({"role": "assistant", "content": full.strip()})
+        history.append({"role": "assistant", "content": full.strip()})
+        del history[:-12]
         return full
 
 
@@ -551,23 +626,59 @@ def list_mics() -> list[str]:
 _LEARN = re.compile(r"\b(learn|train on|record|set up|remember) my voice\b", re.I)
 
 
+def speech_threshold(noise: float, sensitivity: float, echoing: bool = False) -> float:
+    """16-bit RMS. Adapt to quiet arrays without triggering on steady fan noise."""
+    if echoing:
+        return max(500, noise * 6)
+    factor = 1.5 - max(0.0, min(1.0, sensitivity))
+    return max(105, noise * 3.2) * factor
+
+
 class Ears:
     def __init__(self, app: UltronApp):
         self.app = app
         self.restart = threading.Event()
+        self.level = 0
+        self.threshold = 0
+        self.device = ""
+        self.models = None
+
+    def prepare(self):
+        try:
+            self.models = self._models()
+        except Exception:
+            log.warning("Speech models could not load", exc_info=True)
 
     def _models(self):
         from faster_whisper import WhisperModel
 
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
-        wake = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=2)
-        stt = WhisperModel(
-            os.environ.get("ULTRON_DESKTOP_STT", "base.en"),
-            device="cpu",
-            compute_type="int8",
+        def cached(name, **kwargs):
+            try:
+                return WhisperModel(name, local_files_only=True, **kwargs)
+            except FileNotFoundError:
+                return WhisperModel(name, **kwargs)
+            except Exception as exc:
+                if type(exc).__name__ != "LocalEntryNotFoundError":
+                    raise
+                return WhisperModel(name, **kwargs)
+
+        # Multilingual base (not base.en): English, Hindi and Tamil, with language
+        # auto-detected per utterance unless ULTRON_STT_LANG pins one.
+        jobs = (
+            ("tiny.en", {"device": "cpu", "compute_type": "int8",
+                         "cpu_threads": min(6, os.cpu_count() or 2)}),
+            (os.environ.get("ULTRON_DESKTOP_STT", "base"), {"device": "cpu", "compute_type": "int8"}),
         )
-        return wake, stt
+        # Both loads are independent: 0.7 s in parallel instead of 1.2 s here,
+        # and more under the CPU load of a desktop start.
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ultron-whisper-load") as pool:
+            wake = pool.submit(cached, jobs[0][0], **jobs[0][1])
+            stt = pool.submit(cached, jobs[1][0], **jobs[1][1])
+            return wake.result(), stt.result()
 
     @staticmethod
     def burst_text(wake, audio: np.ndarray) -> str:
@@ -579,19 +690,23 @@ class Ears:
             without_timestamps=True,
         )
         heard = " ".join(seg.text for seg in segs)
-        log.info("Burst: %r", heard.strip()[:80])
+        log.info("Wake word detected: %s", bool(_WAKE_ANY.search(heard)))
         return heard
 
     def run(self) -> None:
         import sounddevice as sd
 
-        wake, stt = self._models()
+        while self.models is None:
+            self.app.set_state("error")
+            time.sleep(10)
+            self.prepare()
+        wake, stt = self.models
         log.info("Ears ready")
-        voice_id.ensure_model()  # first start: fetch it now, for the voice setup
+        threading.Thread(target=voice_id.ensure_model, daemon=True).start()
         while True:
             self.restart.clear()
-            dev = pick_mic(self.app.s["mic"])
             try:
+                dev = pick_mic(self.app.s["mic"])
                 with sd.InputStream(
                     samplerate=SR,
                     channels=1,
@@ -599,12 +714,8 @@ class Ears:
                     blocksize=CHUNK,
                     device=dev,
                 ) as stream:
-                    log.info(
-                        "Listening on %s",
-                        sd.query_devices(dev)["name"]
-                        if dev is not None
-                        else "default mic",
-                    )
+                    self.device = sd.query_devices(dev)["name"] if dev is not None else "default mic"
+                    log.info("Listening on %s", self.device)
                     self._loop(stream, wake, stt)
             except Exception:
                 log.warning("Microphone error; retrying in 5 s", exc_info=True)
@@ -622,13 +733,22 @@ class Ears:
     def _loop(self, stream, wake, stt) -> None:
         s = self.app.s
         mouth = self.app.mouth
-        noise = 300.0
+        noise = 45.0
+        last_check = time.monotonic()
         # The 0.4 s before the trigger: the soft start of "Ul-tron" is under the
         # loudness bar, and Whisper hears nothing without it.
         pre: collections.deque = collections.deque(maxlen=5)
         while not self.restart.is_set():
             chunk = stream.read(CHUNK)[0][:, 0]
+            if time.monotonic() - last_check > 8:
+                last_check = time.monotonic()
+                selected = pick_mic(s["mic"])
+                if selected is not None and selected != stream.device:
+                    self.restart.set()
+                    break
             if not s["listening"] or self.app.hud_listening:
+                pre.clear()
+                self.level = 0
                 self.app.set_state("paused")
                 continue
             level = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
@@ -640,7 +760,10 @@ class Ears:
             # While Ultron talks (and for the room's echo just after) its own voice reaches the
             # mic, so only a much louder voice counts.
             echoing = mouth.speaking or time.time() - mouth.last_spoke < 0.6
-            loud = level > max(noise * (6 if echoing else 3), 500)
+            gate = speech_threshold(noise, s["wake_threshold"], echoing)
+            self.threshold = int(gate)
+            self.level = max(int(level), int(self.level * 0.85))
+            loud = level > gate
             if follow and loud:
                 self.app.set_state("hearing")
                 self._hear(stream, stt, [*pre, chunk], noise, wake_word=False)
@@ -654,7 +777,14 @@ class Ears:
                     frames.append(c)
                     lv = float(np.sqrt(np.mean(c.astype(np.float32) ** 2)))
                     peak = max(peak, lv)
-                    quiet = quiet + 1 if lv < max(noise * 1.8, 250) else 0
+                    quiet = quiet + 1 if lv < max(noise * 1.8, gate * 0.5) else 0
+                    if self.app.hud_listening or not s["listening"]:
+                        break
+                if self.app.hud_listening or not s["listening"]:
+                    continue
+                if len(frames) == 20 and max(1, level) > peak * 0.65 and quiet == 0:
+                    # A constant louder noise (fan, new microphone) needs a new baseline.
+                    noise = max(noise, min(level, peak) * 0.6)
                 audio = np.concatenate([*pre, *frames]).astype(np.float32) / 32768.0
                 audio = np.concatenate(
                     [audio, np.zeros(SR // 4, np.float32)]
@@ -674,8 +804,11 @@ class Ears:
                     self._hear(stream, stt, frames, noise, wake_word=True)
                 elif (
                     mouth.speaking
-                    and is_barge_in(
-                        heard, [t for at, t in mouth.said if time.time() - at < 20]
+                    and (
+                        _STOP.match(heard.strip())
+                        or is_barge_in(
+                            heard, [t for at, t in mouth.said if time.time() - at < 20]
+                        )
                     )
                     and voice_id.is_owner(audio)
                 ):
@@ -696,10 +829,12 @@ class Ears:
         start = last_voice = time.time()
         voiced = bool(frames)
         while time.time() - start < 20:
+            if self.restart.is_set() or self.app.hud_listening or not s["listening"]:
+                return
             chunk = stream.read(CHUNK)[0][:, 0]
             frames.append(chunk)
             if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
-                noise * 2.5, 400
+                noise * 2, 85
             ):
                 last_voice, voiced = time.time(), True
             if voiced and time.time() - last_voice > s["pause_s"]:
@@ -712,19 +847,14 @@ class Ears:
                 return
         audio = np.concatenate(frames).astype(np.float32) / 32768.0
         self.app.set_state("thinking")
-        # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
-        # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
-        segs, _ = stt.transcribe(
-            audio,
-            language="en",
-            beam_size=5,
-            vad_filter=True,
-            initial_prompt=_STT_HINTS,
-            hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
-        )
+        from ultron.speech.personal import transcribe_command
+
+        segs, _ = transcribe_command(stt, audio, os.environ.get("ULTRON_STT_LANG", "").strip() or None)
         text = " ".join(seg.text for seg in segs).strip()
         text = _WAKE_PREFIX.sub("", text).strip()
-        log.info("Heard: %s", text[:200])
+        if self.restart.is_set() or self.app.hud_listening or not s["listening"]:
+            return
+        log.info("Heard: %d characters", len(text))
         if not text or _HALLUCINATION.match(text):
             if wake_word:
                 self.app.mouth.say("Yes, sir?")
@@ -798,14 +928,19 @@ def open_hud() -> None:
         # Wait for Ultron's own HUD. Another app (e.g. a different vite site) may hold
         # the default port, so check the page itself, not just that the port is open.
         url = HUD
+        api_port = API.rsplit(":", 1)[-1]
         for _ in range(120):
             env = os.environ.get("ULTRON_HUD_PORT", "")
-            ports = [int(env)] if env.isdigit() else range(5173, 5183)
-            port = next((p for p in ports if _is_hud(p)), None)
-            if port:
-                url = (
-                    f"http://localhost:{port}/ultron?app=1"  # app=1: the page can float
-                )
+            candidates = [HUD, f"http://localhost:{api_port}/ultron"]
+            if _static_hud():
+                candidates = [f"http://localhost:{API.rsplit(':', 1)[-1]}/ultron"]
+            if env.isdigit():
+                candidates.append(f"http://localhost:{env}/ultron")
+            if not _static_hud():
+                candidates += [f"http://localhost:{p}/ultron" for p in range(5173, 5183)]
+            hit = next((c for c in dict.fromkeys(candidates) if _hud_ok(c)), None)
+            if hit:
+                url = f"{hit}?app=1"  # app=1: the page can float
                 break
             time.sleep(1)
         if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
@@ -1103,6 +1238,7 @@ class UltronApp:
         self.brain = Brain(self.mouth)
         self.ears = Ears(self)
         self.hud_listening = False
+        self.omni: dict = {}
         self.pilot = ""  # Pilot mode's status while it is on ("" = off)
         self.pilot_info = {"step": 0, "since": 0.0, "took": 0.0}
         self.conversing = False
@@ -1130,12 +1266,26 @@ class UltronApp:
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
         vision = False
+        failures = 0
+        next_check = time.monotonic() + 60
         while True:
             try:
+                if time.monotonic() >= next_check:
+                    next_check = time.monotonic() + 60
+                    if not self.done and not self.omni.get("kill_switch"):
+                        ensure_ollama()
                 d = httpx.get(
-                    f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
-                ).json()
+                    f"{API}/v1/ultron/events",
+                    params={"client": "desktop", "level": self.ears.level,
+                            "threshold": self.ears.threshold, "listener": self.state},
+                    timeout=5,
+                ).raise_for_status().json()
+                failures = 0
                 self.hud_listening = bool(d.get("hud_listening"))
+                if any(bool((d.get("omni") or {}).get(k)) != bool(self.omni.get(k))
+                       for k in ("kill_switch", "local_only")):
+                    self.mouth.stop()
+                self.omni = d.get("omni") or self.omni
                 vision = bool(d.get("vision_on"))
                 float_hud(vision and bool(d.get("vision_mini")))
                 self.pilot = (
@@ -1153,8 +1303,15 @@ class UltronApp:
                         self.mouth.say(_persona(ev["text"]))
                         if self.icon is not None:
                             self.icon.notify(ev["text"][:250], "Ultron")
+            except httpx.HTTPError:
+                failures += 1
+                if failures >= 3:
+                    self.hud_listening = False
+                if failures in (3, 15, 60) and not self.done and not _port_open(int(API.rsplit(":", 1)[1])):
+                    log.warning("API offline. Restarting local service.")
+                    ensure_services()
             except Exception:
-                pass
+                log.warning("Desktop event processing failed", exc_info=True)
             # the float and Pilot's pill follow quickly
             time.sleep(1 if vision or self.pilot else 2)
 
@@ -1186,6 +1343,24 @@ class UltronApp:
                 self.mouth.stop()
 
         return fn
+
+    def _omni_set(self, **patch) -> None:
+        try:
+            r = httpx.post(f"{API}/v1/ultron/omni", params=patch, timeout=3)
+            if r.is_success:
+                self.omni = r.json()
+        except httpx.HTTPError:
+            log.warning("Omni mode update failed", exc_info=True)
+
+    def _omni_kill(self, on: bool) -> None:
+        try:
+            r = httpx.post(
+                f"{API}/v1/ultron/omni/{'kill' if on else 'release'}", timeout=3
+            )
+            if r.is_success:
+                self.omni = (r.json() or {}).get("state") or self.omni
+        except httpx.HTTPError:
+            log.warning("Omni kill switch failed", exc_info=True)
 
     def _set_mic(self, name: str):
         def fn(_icon, _item):
@@ -1227,6 +1402,18 @@ class UltronApp:
             ),
             Item("Microphone", pystray.Menu(*mics)),
             Item(
+                "Omni mode (broad read and act)",
+                lambda *_: self._omni_set(
+                    enabled=not bool(self.omni.get("enabled", True))
+                ),
+                checked=lambda _i: bool(self.omni.get("enabled", True)),
+            ),
+            Item(
+                "Kill switch (lock every tool)",
+                lambda *_: self._omni_kill(not bool(self.omni.get("kill_switch"))),
+                checked=lambda _i: bool(self.omni.get("kill_switch")),
+            ),
+            Item(
                 "Start with Windows",
                 lambda *_: set_autostart(not autostart_on()),
                 checked=lambda _i: autostart_on(),
@@ -1258,10 +1445,13 @@ class UltronApp:
 
     def _boot(self) -> None:
         self.set_state("starting")
+        warmup = threading.Thread(target=self.ears.prepare, daemon=True, name="ultron-speech-load")
+        warmup.start()
         ensure_services()
         # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
+        warmup.join()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
         self.mouth.say("Ultron online.")
 
@@ -1293,6 +1483,9 @@ def watchdog() -> None:
         )
         if rc == 0:
             return
+        if rc == 3:  # explicit restart, not a native crash
+            log.info("Restarting Ultron desktop")
+            continue
         now = time.time()
         crashes = [t for t in crashes if now - t < 300] + [now]
         log.error("Ultron desktop exited with code %#x; restarting", rc & 0xFFFFFFFF)

@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Single cylinder engine</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #05060a; color: #e8ecf4; font-family: "Segoe UI", system-ui, sans-serif; }
+  #info { position: fixed; left: 20px; top: 18px; z-index: 2; max-width: 420px; pointer-events: none; }
+  #info h1 { font-size: 15px; letter-spacing: .28em; margin: 0 0 6px; color: #ff3b2e; font-weight: 700; }
+  #info p { margin: 0; font-size: 13px; opacity: .78; line-height: 1.45; }
+  #hint { position: fixed; right: 20px; bottom: 16px; font-size: 12px; opacity: .55; z-index: 2; }
+  nav { position: fixed; left: 14px; bottom: 16px; z-index: 3; display:flex; flex-wrap:wrap; gap:6px }
+  button { background: rgba(45,14,15,.94); color: #ffd7d2; border: 1px solid rgba(255,59,46,.5); border-radius: 999px; padding: 9px 12px; font: inherit; font-size: 12px; cursor: pointer; }
+  button:hover,button[aria-pressed=true] { background: rgba(180,50,38,.8); }
+  canvas {touch-action:none}
+  @media(max-width:680px){#hint{display:none}}
+</style>
+</head>
+<body>
+<div id="info"><h1>U L T R O N &middot; 3D STUDIO</h1><p>Single cylinder engine</p></div>
+<nav><button id="toggle">Pause rotation</button><button id="reset">Reset</button><button id="wire" aria-pressed="false">Wireframe</button><button id="save">Save PNG</button></nav>
+<div id="hint">Drag to orbit &middot; scroll to zoom</div>
+<script src="assets/three.min.js"></script>
+<script>
+window.addEventListener('load', () => {
+  const error = msg => { document.querySelector('#info p').textContent = msg; document.querySelector('nav').style.display = 'none'; };
+  if (!window.THREE) return error('Three.js is missing. Restore assets/three.min.js in the studio folder.');
+  const scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x05060a);
+  scene.fog = new THREE.FogExp2(0x05060a, 0.022);
+  const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 200);
+  let renderer;
+  try { renderer = new THREE.WebGLRenderer({ antialias: true }); }
+  catch { return error('WebGL is unavailable. Check browser graphics acceleration.'); }
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.appendChild(renderer.domElement);
+  scene.add(new THREE.HemisphereLight(0x8fb4ff, 0x1a0b0b, 0.75));
+  const key = new THREE.DirectionalLight(0xffffff, 1.15);
+  key.position.set(6, 10, 7); key.castShadow = true;
+  key.shadow.mapSize.set(1024, 1024); key.shadow.camera.left = -10; key.shadow.camera.right = 10; key.shadow.camera.top = 10; key.shadow.camera.bottom = -10;
+  scene.add(key);
+  const rim = new THREE.PointLight(0xff3b2e, 1.4, 30); rim.position.set(-6, 5, -5); scene.add(rim);
+  const rim2 = new THREE.PointLight(0x3ee6ff, 1.0, 28); rim2.position.set(6, 3, -6); scene.add(rim2);
+  const grid = new THREE.GridHelper(40, 40, 0x4a1f1f, 0x1a1d26); grid.position.y = 0.01; scene.add(grid);
+  const root = new THREE.Group(); scene.add(root);
+  const mat = (color, metal) => new THREE.MeshStandardMaterial({ color, metalness: metal ? 0.85 : 0.25, roughness: metal ? 0.25 : 0.55 });
+  function add(geo, color, x, y, z, metal) { const m = new THREE.Mesh(geo, mat(color, metal)); m.position.set(x, y, z); m.castShadow = true; m.receiveShadow = true; root.add(m); return m; }
+  const b = (w, h, d, color, x, y, z, metal) => add(new THREE.BoxGeometry(w, h, d), color, x, y, z, metal);
+  const s = (r, color, x, y, z, seg) => add(new THREE.SphereGeometry(r, seg || 24, seg || 24), color, x, y, z, true);
+  const c = (rt, rb, h, color, x, y, z, rz, seg) => { const m = add(new THREE.CylinderGeometry(rt, rb, h, seg || 24), color, x, y, z, true); if (rz) m.rotation.z = rz; return m; };
+  const k = (r, h, color, x, y, z, ry, seg) => { const m = add(new THREE.ConeGeometry(r, h, seg || 24), color, x, y, z, false); if (ry) m.rotation.y = ry; return m; };
+  const t = (R, r, color, x, y, z, rx, tube) => { const m = add(new THREE.TorusGeometry(R, r, 20, 48), color, x, y, z, true); m.rotation.x = rx || 0; if (tube) m.rotation.y = tube; return m; };
+  let mechanism = null, resetMechanism = null;
+
+  // Single-cylinder slider-crank. Shaft along Z, piston constrained to the Y axis.
+  const fill = new THREE.DirectionalLight(0xe5efff, 1.1);
+  fill.position.set(-4,4,6); scene.add(fill);
+  const finish = m => { m.material.metalness=.48; m.material.roughness=.34; };
+  const crankRadius = 0.72, rodLength = 2.35, axleY = 1.35;
+  const shaft = c(.18,.18,2.65,'#95a0b0',0,axleY,0,0,48);
+  shaft.rotation.x = Math.PI/2;
+  const wheel = t(1.0,.16,'#ff3b2e',0,axleY,-.92);
+  const arms = [-.38,.38].map(z => b(.34,1.32,.22,'#ff3b2e',0,axleY,z,true));
+  const pin = c(.155,.155,1.06,'#ffbe55',0,axleY,0,0,40);
+  pin.rotation.x = Math.PI/2;
+  const rod = b(.25,rodLength,.24,'#c8cdd7',0,2.5,0,true);
+  const piston = c(.57,.57,.82,'#a9b3bd',0,4.42,0,0,64);
+  const rings = [.14,.28].map(y => t(.57,.035,'#353940',0,4.42+y,0,Math.PI/2));
+  const joint = c(.12,.12,1.19,'#ffbe55',0,4.42,0,0,40);
+  joint.rotation.x = Math.PI/2;
+  const liner = add(new THREE.CylinderGeometry(.65,.65,2.45,64,1,true),'#7acfff',0,3.75,0,false);
+  [piston,rod,shaft,pin,joint,wheel,...rings,...arms].forEach(finish);
+  Object.assign(liner.material,{transparent:true,opacity:.21,depthWrite:false,side:THREE.DoubleSide});
+  for (const z of [-.94,.94]) {
+    b(2.95,.2,.46,'#384354',0,.1,z,true);
+    for (const side of [-1,1]) b(.2,1.19,.28,'#657080',side*1.34,.7,z,true);
+  }
+  let angle=0, running=!matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const drive = document.createElement('button'), step = document.createElement('button');
+  const speed = document.createElement('input');
+  speed.type='range'; speed.min='1'; speed.max='90'; speed.value='24';
+  speed.setAttribute('aria-label','Crankshaft revolutions per minute');
+  const sync = () => { drive.textContent = (running?'Stop':'Run')+' engine · '+speed.value+' rpm'; };
+  drive.onclick=()=>{running=!running;sync();};
+  speed.oninput=sync;
+  step.textContent='Step 15°';
+  step.onclick=()=>{running=false;angle+=Math.PI/12;sync();};
+  document.querySelector('nav').append(drive,step,speed); sync();
+  mechanism = dt => {
+    if (running) angle=(angle+dt*Number(speed.value)*Math.PI/30)%(2*Math.PI);
+    const x=crankRadius*Math.sin(angle), dy=crankRadius*Math.cos(angle);
+    const lift=Math.sqrt(rodLength*rodLength-x*x), y=axleY+dy+lift;
+    for(const arm of arms) {
+      arm.position.x=x*.35; arm.position.y=axleY+dy*.35; arm.rotation.z=-angle;
+    }
+    wheel.rotation.z=-angle;
+    pin.position.set(x,axleY+dy,0);
+    rod.position.set(x/2,axleY+dy+lift/2,0);
+    rod.rotation.z=Math.atan2(x,lift);
+    piston.position.y=joint.position.y=y;
+    rings.forEach((ring,i)=>ring.position.y=y+.14*(i+1));
+  };
+  resetMechanism=()=>{angle=0;running=false;mechanism(0);sync();};
+  mechanism(0);
+
+  root.traverse(o => { if (o.isMesh) o.castShadow = o.receiveShadow = true; });
+  // Simple orbit controls (no external addons).
+  let theta = 0.65, phi = 1.12, radius, auto = !matchMedia('(prefers-reduced-motion: reduce)').matches, drag = false, px = 0, py = 0;
+  const bounds = new THREE.Box3();
+  root.traverse(o => { if (o.isMesh) bounds.expandByObject(o); });
+  const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+  const target = sphere.center;
+  const fit = () => sphere.radius * 1.14 / Math.sin(Math.atan(Math.tan(camera.fov * Math.PI / 360) * Math.min(1, camera.aspect)));
+  const reset = () => { theta = 0.65; phi = 1.12; radius = fit(); camera.far = Math.max(200, radius * 6); camera.updateProjectionMatrix(); };
+  reset();
+  function place() {
+    camera.position.set(target.x + radius * Math.sin(phi) * Math.sin(theta), target.y + radius * Math.cos(phi), target.z + radius * Math.sin(phi) * Math.cos(theta));
+    camera.lookAt(target);
+  }
+  const el = renderer.domElement;
+  el.addEventListener('pointercancel', () => { drag = false; });
+  el.addEventListener('pointerdown', e => { drag = true; px = e.clientX; py = e.clientY; el.setPointerCapture(e.pointerId); });
+  el.addEventListener('pointerup', e => { drag = false; });
+  el.addEventListener('pointermove', e => { if (!drag) return; theta -= (e.clientX - px) * 0.008; phi = Math.max(0.25, Math.min(1.52, phi - (e.clientY - py) * 0.006)); px = e.clientX; py = e.clientY; });
+  el.addEventListener('wheel', e => { e.preventDefault(); radius = Math.max(sphere.radius * 0.5, Math.min(fit() * 3, radius * Math.exp(e.deltaY * 0.001))); }, { passive: false });
+  const toggle = document.getElementById('toggle');
+  const label = () => { toggle.textContent = auto ? 'Pause rotation' : 'Resume rotation'; };
+  label();
+  toggle.onclick = () => { auto = !auto; label(); };
+  document.getElementById('reset').onclick = () => {
+    auto = drag = false;
+    if (resetMechanism) resetMechanism();
+    label(); reset(); place(); renderer.render(scene, camera);
+  };
+  document.getElementById('wire').onclick = e => {
+    const on = e.target.getAttribute('aria-pressed') !== 'true';
+    e.target.setAttribute('aria-pressed', String(on));
+    root.traverse(o => { if (o.isMesh) o.material.wireframe = on; });
+  };
+  document.getElementById('save').onclick = () => {
+    renderer.render(scene, camera);
+    const a = document.createElement('a');
+    a.download = 'ultron-scene.png'; a.href = el.toDataURL('image/png'); a.click();
+  };
+  addEventListener('resize', () => { camera.aspect = innerWidth / innerHeight; reset(); renderer.setSize(innerWidth, innerHeight); });
+  const clock = new THREE.Clock();
+  function frame() {
+    requestAnimationFrame(frame);
+    const dt = Math.min(clock.getDelta(), 0.05);
+    if (mechanism) mechanism(dt);
+    if (auto && !drag) theta += dt * 0.28;
+    place();
+    renderer.render(scene, camera);
+  }
+  frame();
+});
+</script>
+</body>
+</html>

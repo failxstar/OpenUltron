@@ -177,6 +177,14 @@ browser = [
 # Background Ultron desktop app: tray icon, offline "hey Ultron" wake word,
 # screenshots for local screen reading, calendar feed, natural voice.
 ultron-desktop = [
+    "pypdf>=6.1",
+    "qrcode>=8",
+    "winrt-Windows.Media.Ocr; sys_platform == 'win32'",
+    "winrt-Windows.Graphics.Imaging; sys_platform == 'win32'",
+    "winrt-Windows.Storage.Streams; sys_platform == 'win32'",
+    "winrt-Windows.Globalization; sys_platform == 'win32'",
+    "winrt-Windows.Foundation; sys_platform == 'win32'",
+    "winrt-Windows.Foundation.Collections; sys_platform == 'win32'",
     "pystray>=0.19",
     "pillow>=10.0",
     "openwakeword>=0.6",

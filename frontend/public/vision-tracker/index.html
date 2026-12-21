@@ -3,20 +3,25 @@
 <title>Ultron vision tracker</title>
 <script type="module">
   // Hand gestures and object detection for Vision mode (Google MediaPipe, Apache-2.0).
-  // This page runs in a sandboxed, opaque-origin iframe: the code it loads from the CDN
+  // This page runs in a sandboxed, opaque-origin iframe: the local tracker
   // can never call Ultron's API or touch the camera. The HUD posts it frames
   // (ImageBitmap) and gets back plain numbers: hand points, gesture names, object boxes.
   // ponytail: no face mesh or body pose on screen; the vision model judges makeup and
   // posture from the frame you ask about. Add them back only for live coaching.
-  const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0';
-  const M = 'https://storage.googleapis.com/mediapipe-models';
+  const MP = new URL('.', location.href).href.slice(0, -1);
   const say = (msg) => parent.postMessage(msg, '*');
   try {
     const { FilesetResolver, GestureRecognizer, ObjectDetector } = await import(`${MP}/vision_bundle.mjs`);
     const files = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
-    let delegate = 'GPU';
+    // Software WebGL can take seconds per frame. Use the WASM CPU path there.
+    const probe = document.createElement('canvas').getContext('webgl2', { failIfMajorPerformanceCaveat: true });
+    const info = probe?.getExtension('WEBGL_debug_renderer_info');
+    const software = !probe || (info && /SwiftShader|llvmpipe|Software/i.test(probe.getParameter(info.UNMASKED_RENDERER_WEBGL)));
+    probe?.getExtension('WEBGL_lose_context')?.loseContext();
+    let delegate = software ? 'CPU' : 'GPU';
     const make = async (Task, path, extra) => {
-      const opts = (d) => ({ baseOptions: { modelAssetPath: `${M}/${path}`, delegate: d }, runningMode: 'VIDEO', ...extra });
+      const opts = (d) => ({ baseOptions: { modelAssetPath: `${MP}/${path}`, delegate: d }, runningMode: 'VIDEO', ...extra });
+      if (software) return Task.createFromOptions(files, opts('CPU'));
       try {
         return await Task.createFromOptions(files, opts('GPU'));
       } catch {
@@ -25,23 +30,26 @@
       }
     };
     const [hands, objects] = await Promise.all([
-      make(GestureRecognizer, 'gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task', {
+      make(GestureRecognizer, 'gesture_recognizer.task', {
         numHands: 2,
         minHandDetectionConfidence: 0.6,
         minHandPresenceConfidence: 0.6,
         minTrackingConfidence: 0.6,
       }),
-      make(ObjectDetector, 'object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite', {
+      make(ObjectDetector, 'efficientdet_lite0.tflite', {
         scoreThreshold: 0.45,
         maxResults: 4,
         categoryDenylist: ['person'],
-      }),
+      }).catch(() => null),
     ]);
     const pairs = GestureRecognizer.HAND_CONNECTIONS.map((c) => [c.start, c.end]);
-    say({ type: 'ready', links: { hand: pairs }, delegate });
+    say({ type: 'ready', links: { hand: pairs }, delegate, objects: !!objects });
     const r4 = (v) => Math.round(v * 1e4) / 1e4;
     let last = 0;
     let n = 0;
+    const ctx = new OffscreenCanvas(32, 18).getContext('2d', { willReadFrequently: true });
+    let previous;
+    let moving = 0;
     addEventListener('message', (e) => {
       if (e.source !== parent || !(e.data?.frame instanceof ImageBitmap)) return;
       const f = e.data.frame;
@@ -57,7 +65,18 @@
             score: r4(h.gestures[i]?.[0]?.score ?? 0),
           })),
         };
-        if (n++ % 3 === 0) {
+        if (ctx) {
+          ctx.drawImage(f, 0, 0, 32, 18);
+          const pixels = ctx.getImageData(0, 0, 32, 18).data;
+          let changed = 0;
+          if (previous) for (let i = 1; i < pixels.length; i += 4) {
+            if (Math.abs(pixels[i] - previous[i]) > 26) changed++;
+          }
+          previous = pixels;
+          moving = changed > 22 && changed < 480 ? Math.min(4, moving + 1) : Math.max(0, moving - 1);
+          out.moving = moving >= 2;
+        }
+        if (objects && n++ % 3 === 0) {
           // objects every third frame: they move slower than fingers
           out.objects = objects.detectForVideo(f, t).detections.map((d) => ({
             label: d.categories[0]?.categoryName ?? '',
@@ -67,6 +86,8 @@
           }));
         }
         say(out);
+      } catch {
+        say({ type: 'error' });
       } finally {
         f.close();
       }

@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import time
 
 import click
 from rich.console import Console
@@ -216,6 +217,11 @@ def serve(
     """Start the OpenAI-compatible API server."""
     print_banner(quiet=(ctx.obj or {}).get("quiet", False))
     console = Console(stderr=True)
+    _t0 = time.monotonic()
+
+    def mark(label: str) -> None:
+        if os.getenv("ULTRON_STARTUP_TRACE") == "1":
+            console.print(f"[dim]startup {label}: {time.monotonic() - _t0:.2f}s[/dim]")
 
     # Check for server dependencies
     try:
@@ -235,10 +241,36 @@ def serve(
     inject_credentials()
 
     config = load_config()
+    desktop_service = os.getenv("ULTRON_DESKTOP_SERVICE") == "1"
+    if desktop_service and config.speech.backend in ("auto", "faster-whisper"):
+        config.speech.backend = "faster-whisper"
+        if config.speech.device == "auto":
+            config.speech.device = "cpu"
+            config.speech.compute_type = "int8"
+
+    def load_speech():
+        try:
+            from ultron.speech._discovery import get_speech_backend
+
+            return get_speech_backend(config)
+        except Exception as exc:
+            logger.warning("Speech backend discovery failed: %s", type(exc).__name__)
+            return None
+
+    speech_future = None
+    if desktop_service and config.speech.backend == "faster-whisper":
+        # Speech imports and model loading take several seconds on Windows. Let
+        # the HUD and text commands start while the local recognizer initializes.
+        from concurrent.futures import ThreadPoolExecutor
+
+        loader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ultron-whisper")
+        speech_future = loader.submit(load_speech)
+        loader.shutdown(wait=False)
 
     # Resolve host/port from CLI args or config
     bind_host = host or config.server.host
     bind_port = port if port is not None else config.server.port
+    mark("config + speech submitted")
 
     # Set up engine
     register_builtin_models()
@@ -265,7 +297,15 @@ def serve(
     selection_model = (
         model_name or config.server.model or config.intelligence.default_model or None
     )
-    resolved = get_engine(config, engine_key, model=selection_model)
+    # Desktop mode talks to Ollama for local inference: probe it directly
+    # instead of first timing out on every other configured engine.
+    resolved = (
+        get_engine(config, "ollama", model=selection_model)
+        if desktop_service and engine_key is None
+        else None
+    )
+    if resolved is None:
+        resolved = get_engine(config, engine_key, model=selection_model)
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"
@@ -274,6 +314,7 @@ def serve(
         sys.exit(1)
 
     engine_name, engine = resolved
+    mark("engine resolved")
 
     # Apply security guardrails
     from ultron.security import setup_security
@@ -329,7 +370,13 @@ def serve(
         logger.debug("Engine instrumentation failed: %s", exc)
 
     # Discover models
-    all_engines = discover_engines(config)
+    # The Windows HUD routes NVIDIA requests directly. Reuse its verified Ollama
+    # engine instead of probing unrelated, unconfigured local inference servers.
+    all_engines = (
+        [(engine_name, engine)]
+        if desktop_service and engine_name == "ollama"
+        else discover_engines(config)
+    )
     all_models = discover_models(all_engines)
     for ek, model_ids in all_models.items():
         merge_discovered_models(ek, model_ids)
@@ -348,6 +395,7 @@ def serve(
         engine_name = "multi"
         all_models[engine_name] = engine.list_models()
         merge_discovered_models(engine_name, all_models[engine_name])
+    mark("models discovered")
 
     # Resolve model
     configured_model = (
@@ -380,22 +428,33 @@ def serve(
     # controls only prompt-context injection, so disabling it must not leave
     # explicit memory_* tools with a null backend. Built before the scheduler so
     # AgentExecutor can reuse it.
-    memory_backend = None
-    try:
-        from ultron.core.registry import MemoryRegistry
-        from ultron.tools import storage
+    def build_memory_backend():
+        try:
+            from ultron.core.registry import MemoryRegistry
+            from ultron.tools import storage
 
-        storage.ensure_backends()
+            storage.ensure_backends()
 
-        mem_key = config.memory.default_backend
-        if MemoryRegistry.contains(mem_key):
-            memory_backend = MemoryRegistry.create(
-                mem_key,
-                db_path=config.memory.db_path,
-            )
-            console.print("  Memory:    [cyan]active[/cyan]")
-    except Exception as exc:
-        logger.debug("Memory backend init failed: %s", exc)
+            mem_key = config.memory.default_backend
+            if MemoryRegistry.contains(mem_key):
+                console.print("  Memory:    [cyan]active[/cyan]")
+                return MemoryRegistry.create(mem_key, db_path=config.memory.db_path)
+        except Exception as exc:
+            logger.debug("Memory backend init failed: %s", exc)
+        return None
+
+    memory_backend = memory_future = None
+    if desktop_service:
+        # Importing the storage backends costs seconds; the HUD doesn't need
+        # them to start, so build it alongside the speech models instead.
+        from concurrent.futures import ThreadPoolExecutor
+
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ultron-memory")
+        memory_future = pool.submit(build_memory_backend)
+        pool.shutdown(wait=False)
+    else:
+        memory_backend = build_memory_backend()
+    mark("memory backend")
 
     # Resolve agent
     agent = None
@@ -415,6 +474,7 @@ def serve(
         )
     except Exception as exc:
         logger.warning("Managed-agent MCP tools failed to load: %s", exc)
+    mark("mcp discovery")
 
     if agent_key:
         try:
@@ -500,6 +560,8 @@ def serve(
             console.print(f"[yellow]Agent '{agent_key}' failed to load: {exc}[/yellow]")
             traceback.print_exc()
 
+    mark("agent resolved")
+
     # Set up channel backend if enabled
     channel_bridge = None
     if config.channel.enabled and config.channel.default_channel:
@@ -569,17 +631,12 @@ def serve(
             rate_limiter=sec.rate_limiter,
         )
         _wire_system.wire_channel(channel_bridge)
+    mark("channel wired")
 
     # Set up speech backend
-    speech_backend = None
-    try:
-        from ultron.speech._discovery import get_speech_backend
-
-        speech_backend = get_speech_backend(config)
-        if speech_backend:
-            console.print(f"  Speech: [cyan]{speech_backend.backend_id}[/cyan]")
-    except Exception as exc:
-        logger.debug("Speech backend discovery failed: %s", exc)
+    speech_backend = None if speech_future else load_speech()
+    if speech_backend:
+        console.print(f"  Speech: [cyan]{speech_backend.backend_id}[/cyan]")
 
     # Create app
     from ultron.server.app import create_app
@@ -803,6 +860,21 @@ def serve(
         webhook_config=webhook_config,
         cors_origins=cors_origins,
     )
+    if speech_future is not None:
+        app.state.speech_future = speech_future
+
+        def speech_ready(future):
+            app.state.speech_backend = future.result()
+            if app.state.speech_backend is None:
+                logger.warning("Desktop Whisper unavailable; check the cached speech model.")
+
+        speech_future.add_done_callback(speech_ready)
+    if memory_future is not None:
+        app.state.memory_future = memory_future
+        memory_future.add_done_callback(
+            lambda future: setattr(app.state, "memory_backend", future.result())
+        )
+    mark("app created")
 
     console.print(
         f"[green]Starting Ultron API server[/green]\n"
@@ -829,4 +901,5 @@ def serve(
 
     from ultron.server.daemon import run_server
 
+    mark("binding server")
     run_server(app, host=bind_host, port=bind_port, log_level="info")

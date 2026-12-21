@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import threading
 import uuid
 import weakref
@@ -161,6 +162,10 @@ async def chat_completions(request_body: ChatCompletionRequest, request: Request
     engine = request.app.state.engine
     agent = getattr(request.app.state, "agent", None)
     model = request_body.model
+    # Only the alias follows the configured fallback. Respect explicit model IDs.
+    _local_model = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "").strip()
+    if _local_model and model == "local":
+        model = _local_model
     use_server_agent = (
         agent is not None
         and not request_body.tools

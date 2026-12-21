@@ -995,6 +995,12 @@ speech_router = APIRouter(prefix="/v1/speech", tags=["speech"])
 async def transcribe_speech(request: Request):
     """Transcribe uploaded audio to text."""
     backend = getattr(request.app.state, "speech_backend", None)
+    loading = getattr(request.app.state, "speech_future", None)
+    if backend is None and loading is not None:
+        try:
+            backend = await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(loading)), 15)
+        except TimeoutError as exc:
+            raise HTTPException(status_code=503, detail="Whisper is still loading") from exc
     if backend is None:
         raise HTTPException(status_code=501, detail="Speech backend not configured")
 
@@ -1007,6 +1013,12 @@ async def transcribe_speech(request: Request):
     language = form.get("language")
 
     from ultron import voice_id
+    from ultron.server import ultron_omni
+
+    if (form.get("local_only") == "1" or ultron_omni.offline()) and getattr(
+        backend, "backend_id", None
+    ) != "faster-whisper":
+        raise HTTPException(status_code=409, detail="Local Whisper is unavailable")
 
     if voice_id.active():  # learned the owner's voice: ignore anyone else
         from faster_whisper.audio import decode_audio
@@ -1046,9 +1058,12 @@ async def speech_health(request: Request):
     """Check if a speech backend is available."""
     backend = getattr(request.app.state, "speech_backend", None)
     if backend is None:
+        loading = getattr(request.app.state, "speech_future", None)
+        if loading is not None and not loading.done():
+            return {"available": False, "reason": "Whisper is still loading"}
         return {"available": False, "reason": "No speech backend configured"}
     try:
-        available = backend.health()
+        available = await asyncio.to_thread(backend.health)
         reason = None
     except Exception as exc:
         logger.exception("Speech health check failed")

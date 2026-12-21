@@ -369,6 +369,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         target = str(args.get("text", "")).strip()[:100]
         if not target:
             return "What should I click?"
+        if re.search(r"\b(buy|pay|purchase|place order|checkout|donate|transfer funds)\b", target, re.I):
+            return "Please complete any payment or purchase yourself."
         if _RISKY_CLICK.search(target):
             return {
                 "confirm": f"I'm about to click “{target}” in the Ultron browser. That may buy, send, submit or "
@@ -385,6 +387,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         )
         if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
             return "I don't type passwords, PINs, codes or card numbers. Please type that yourself in the Ultron browser."
+        if not field:
+            return "Which field should I type in?"
 
         def type_(w: _Worker) -> str:
             page = w._page()
@@ -407,9 +411,13 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             ):
                 return "I don't type passwords, PINs or codes. Please type that one yourself in the Ultron browser."
             loc.fill(text)
+            if loc.evaluate("e => e.value ?? e.innerText") != text:
+                return f"I couldn't verify the text in {field}. I stopped before submitting."
             if args.get("press_enter"):
+                if loc.get_attribute("type") != "search" and loc.get_attribute("role") != "searchbox":
+                    return f"Verified the text in {field}. Please review and submit it yourself."
                 loc.press("Enter")
-            return f"Typed into {field}."
+            return f"Verified the text in {field}."
 
         return _w().call(type_)
 
@@ -417,6 +425,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         key = str(args.get("key", "")).strip().lower().replace(" ", "")
         if key == "f12":
             return execute("browser_devtools", {})
+        if key in ("space", "enter"):
+            return "That key could submit the page. Please press it yourself."
         if key not in _KEYS:
             return f"I can press {', '.join(sorted(_KEYS))}."
         canon = {
@@ -442,9 +452,11 @@ def execute(action: str, args: dict[str, Any]) -> str:
 
         def go(w: _Worker) -> str:
             page = w._page()
-            page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            response = page.goto(args["url"], wait_until="domcontentloaded", timeout=30000)
+            if response is None or not response.ok:
+                return f"Navigation failed: {response.status if response else 'no response'}."
             page.bring_to_front()
-            return f"Opened {page.title() or urlparse(args['url']).hostname} in the Ultron browser."
+            return f"Loaded {urlparse(page.url).hostname} in the Ultron browser (HTTP {response.status})."
 
         return _w().call(go)
 
@@ -455,9 +467,13 @@ def execute(action: str, args: dict[str, Any]) -> str:
             loc = _locate(page, args["text"])
             if loc is None:
                 return f"I couldn't find “{args['text']}” on this page."
+            snapshot = "() => [location.href, document.body.innerText.slice(0, 20000)]"
+            before = page.evaluate(snapshot)
             loc.click(timeout=10000)
             page.wait_for_load_state("domcontentloaded", timeout=15000)
-            return f"Clicked “{args['text']}”. Now on: {page.title()}."
+            if page.evaluate(snapshot) == before:
+                return "Clicked, but nothing on the page changed. Check the result before continuing."
+            return f"Clicked “{args['text']}”; the page changed. Now on: {page.title()}."
 
         return _w().call(click)
 

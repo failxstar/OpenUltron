@@ -67,9 +67,8 @@ export async function checkLink(): Promise<boolean> {
       ok = false;
     }
   }
-  const was = synced;
   synced = ok;
-  if (ok && !was) await flushQueue();
+  if (ok) await flushQueue();
   return ok;
 }
 
@@ -97,9 +96,23 @@ async function postHistory(entries: HistoryEntry[], headers: Record<string, stri
   }
 }
 
+let flushing = false;
 async function flushQueue(): Promise<void> {
-  const q = readQueue();
-  if (q.length && (await postHistory(q, authHeaders()))) localStorage.removeItem(QUEUE);
+  if (flushing) return;
+  flushing = true;
+  try {
+    // The server accepts 200 entries per request. Preserve turns added during upload.
+    while (isSynced()) {
+      const batch = readQueue().slice(0, 200);
+      if (!batch.length || !await postHistory(batch, authHeaders())) break;
+      const sent = new Set(batch.map((e) => e.id));
+      const rest = readQueue().filter((e) => !sent.has(e.id));
+      if (rest.length) localStorage.setItem(QUEUE, JSON.stringify(rest));
+      else localStorage.removeItem(QUEUE);
+    }
+  } finally {
+    flushing = false;
+  }
 }
 
 /** Store one exchange in the shared history (or queue it until the PC is back). */

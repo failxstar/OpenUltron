@@ -122,6 +122,7 @@ _RISKY = re.compile(
     re.I,
 )
 _TEXT_BOXES = {"Edit", "Document", "ComboBox"}
+_PURCHASE = re.compile(r"\b(buy|pay|purchase|place order|check ?out|donate|transfer funds)\b", re.I)
 _RISKY_KEYS = {
     "alt+f4",
     "ctrl+w",
@@ -216,6 +217,13 @@ def press(combo: str) -> None:
         _user32.keybd_event(vk, 0, 0, 0)
     for vk in reversed(vks):
         _user32.keybd_event(vk, 0, 2, 0)
+
+
+def keys_need_confirmation(combo: str) -> bool:
+    """Enter/Delete can submit or remove things even in a one-key shortcut."""
+    combo = combo.strip().lower().replace(" ", "")
+    keys = {key for key in combo.split("+") if key}
+    return combo in _RISKY_KEYS or bool(keys & {"enter", "return", "delete", "del"})
 
 
 GLIDE = (
@@ -749,6 +757,8 @@ def _point(win: Any, app: str, args: dict[str, Any]) -> Any:
     target = str(args.get("target", "")).strip()[:200]
     if not target:
         return "Say what to click."
+    if _PURCHASE.search(target):
+        return "Please complete any payment or purchase yourself."
     if any(e.password for e in _snapshot(win, fresh=True)):
         return "A password field is on screen, so I won't send a picture of it. Click it yourself."
     at = _locate(win, target)
@@ -819,9 +829,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         app = str(args.get("app", "") or "")
         if name == "desktop_keys":
             combo = str(args.get("keys", "")).strip().lower().replace(" ", "")
-            if combo in _RISKY_KEYS:
+            if keys_need_confirmation(combo):
                 return {
-                    "confirm": f"I'm about to press {combo} in {app or 'the active window'}. That can close or delete "
+                    "confirm": f"I'm about to press {combo} in {app or 'the active window'}. That can submit, close or delete "
                     "things. Say yes to press it, or cancel.",
                     "action": "keys",
                     "args": {"keys": combo, "app": app},
@@ -861,6 +871,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 "right": bool(args.get("right")),
             }
             # A text box named "Post body" only takes typing; buttons and links act.
+            if ctrl.type not in _TEXT_BOXES and _PURCHASE.search(ctrl.name or target):
+                return "Please complete any payment or purchase yourself."
             if ctrl.type not in _TEXT_BOXES and _RISKY.search(ctrl.name or target):
                 return {
                     "confirm": f"I'm about to click “{ctrl.name}” in {win.Name}. That may delete, send, buy, install "
@@ -879,6 +891,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 str(args.get("text", ""))[:2000],
                 str(args.get("field", "") or "").strip(),
             )
+            if "\n" in text or "\r" in text:
+                return "Type one line at a time. Pressing Enter needs separate confirmation."
             if re.search(r"pass(word|code)|\bpin\b|otp|cvv|card number", field, re.I):
                 return "I don't type passwords, PINs, codes or card numbers. Please type that yourself."
             if args.get("id") is not None:
@@ -927,6 +941,8 @@ def execute(action: str, args: dict[str, Any]) -> str:
     with auto.UIAutomationInitializerInThread():
         win = _window(args.get("app", ""))
         if action == "keys":
+            if args.get("app") and win is None:
+                return "That window is gone. No keys were pressed."
             if win is not None and not focus(win.NativeWindowHandle):
                 return f"Windows wouldn't let me focus {win.Name}."
             press(args["keys"])

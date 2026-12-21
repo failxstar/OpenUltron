@@ -376,7 +376,12 @@ export interface SpeechHealth {
   reason?: string;
 }
 
-export async function transcribeAudio(audioBlob: Blob, filename = 'recording.webm'): Promise<TranscriptionResult> {
+export async function transcribeAudio(
+  audioBlob: Blob,
+  filename = 'recording.webm',
+  language?: string,
+  localOnly = false,
+): Promise<TranscriptionResult> {
   if (isTauri()) {
     try {
       const buffer = await audioBlob.arrayBuffer();
@@ -391,6 +396,10 @@ export async function transcribeAudio(audioBlob: Blob, filename = 'recording.web
   }
   const formData = new FormData();
   formData.append('file', audioBlob, filename);
+  // Whisper is multilingual: hint the selected language (ta / hi / en) so short
+  // Tamil or Hindi utterances aren't misdetected as English.
+  if (language) formData.append('language', language);
+  if (localOnly) formData.append('local_only', '1');
   const res = await apiFetch(`/v1/speech/transcribe`, {
     method: 'POST',
     body: formData,

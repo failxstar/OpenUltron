@@ -266,6 +266,11 @@ def create_app(
         _origins = [o.strip() for o in _env_origins.split(",") if o.strip()]
     else:
         _origins = [
+            *[
+                f"http://{host}:{p}"
+                for host in ("localhost", "127.0.0.1")
+                for p in range(8000, 8010)
+            ],
             "http://localhost:5173",
             "http://127.0.0.1:5173",
             "http://localhost:5174",
@@ -574,6 +579,13 @@ def create_app(
                 # Path traversal prevention
                 resolved_root = static_dir.resolve()
                 if candidate.is_relative_to(resolved_root) and candidate.is_file():
+                    # The tracker has an opaque sandbox origin. Only its public assets
+                    # need anonymous CORS, never the API or the rest of the HUD.
+                    if candidate.is_relative_to(resolved_root / "vision-tracker"):
+                        return FileResponse(candidate, headers={
+                            "Access-Control-Allow-Origin": "*",
+                            "Cache-Control": "no-cache",
+                        }, media_type={".mjs": "text/javascript", ".wasm": "application/wasm"}.get(candidate.suffix))
                     return FileResponse(candidate, headers=_NO_CACHE_HEADERS)
             return FileResponse(
                 static_dir / "index.html",

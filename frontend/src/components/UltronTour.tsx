@@ -22,7 +22,7 @@ const SKILLS: Array<[string, string, string]> = [
   ['Your voice', 'Answers only your voice once it has learned it. Reset it any time in Settings', '“Ultron, learn my voice” · “forget my voice”'],
 ];
 
-export function UltronTour({ start, onClose }: { start: number; onClose: () => void }) {
+export function UltronTour({ start, onClose, onRecording }: { start: number; onClose: () => void; onRecording?: (active: boolean) => void }) {
   const [step, setStep] = useState(start);
   const [voice, setVoice] = useState<Voice>(null);
   useEffect(() => {
@@ -86,7 +86,7 @@ export function UltronTour({ start, onClose }: { start: number; onClose: () => v
             </ul>
           </>
         )}
-        {step === VOICE && <VoiceSetup voice={voice} setVoice={setVoice} />}
+        {step === VOICE && <VoiceSetup voice={voice} setVoice={setVoice} onRecording={onRecording} />}
         {last && (
           <>
             <h2>You're set</h2>
@@ -112,7 +112,7 @@ export function UltronTour({ start, onClose }: { start: number; onClose: () => v
   );
 }
 
-function VoiceSetup({ voice, setVoice }: { voice: Voice; setVoice: (v: Voice) => void }) {
+function VoiceSetup({ voice, setVoice, onRecording }: { voice: Voice; setVoice: (v: Voice) => void; onRecording?: (active: boolean) => void }) {
   const lines = voice?.lines ?? [];
   const enrolled = !!voice?.enrolled;
   const setEnrolled = (e: boolean) => setVoice({ lines, enrolled: e });
@@ -122,7 +122,11 @@ function VoiceSetup({ voice, setVoice }: { voice: Voice; setVoice: (v: Voice) =>
   const [status, setStatus] = useState('');
   const recRef = useRef<{ r: MediaRecorder; stream: MediaStream; t0: number; timer: number } | null>(null);
 
-  useEffect(() => () => recRef.current?.stream.getTracks().forEach((t) => t.stop()), []);
+  useEffect(() => () => {
+    clearInterval(recRef.current?.timer);
+    recRef.current?.stream.getTracks().forEach((t) => t.stop());
+    onRecording?.(false);
+  }, [onRecording]);
 
   const stop = () => recRef.current?.r.state === 'recording' && recRef.current.r.stop();
 
@@ -136,6 +140,7 @@ function VoiceSetup({ voice, setVoice }: { voice: Voice; setVoice: (v: Voice) =>
       r.ondataavailable = (e) => e.data.size && parts.push(e.data);
       const t0 = performance.now();
       r.onstop = () => {
+        onRecording?.(false);
         clearInterval(recRef.current?.timer);
         stream.getTracks().forEach((t) => t.stop());
         const s = (performance.now() - t0) / 1000;
@@ -145,6 +150,7 @@ function VoiceSetup({ voice, setVoice }: { voice: Voice; setVoice: (v: Voice) =>
         setClips((c) => c.map((x, j) => (j === i ? { blob: new Blob(parts, { type: r.mimeType }), secs: s } : x)));
       };
       r.start();
+      onRecording?.(true);
       const timer = window.setInterval(() => {
         const ms = performance.now() - t0;
         setSecs(ms / 1000);

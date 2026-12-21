@@ -16,6 +16,8 @@ import re
 import sqlite3
 import threading
 import time
+from contextlib import closing, contextmanager
+from pathlib import Path
 from typing import Any
 
 from ultron.core.paths import get_config_dir
@@ -110,10 +112,18 @@ DB_PATH = get_config_dir() / "ultron.db"
 _lock = threading.Lock()
 
 
-def db() -> sqlite3.Connection:
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-    con = sqlite3.connect(DB_PATH, timeout=10)
-    con.executescript(
+@contextmanager
+def transaction(path: Path, schema: str):
+    """SQLite's own context manager commits or rolls back but leaves the file open."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=10)) as con, con:
+        con.executescript(schema)
+        yield con
+
+
+def db():
+    return transaction(
+        DB_PATH,
         """
         CREATE TABLE IF NOT EXISTS actions (ts REAL, channel TEXT, tool TEXT, args TEXT, result TEXT);
         CREATE TABLE IF NOT EXISTS memory (id INTEGER PRIMARY KEY, fact TEXT UNIQUE, ts REAL);
@@ -121,7 +131,6 @@ def db() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);
         """
     )
-    return con
 
 
 def log_action(channel: str, tool: str, args: Any, result: str) -> None:

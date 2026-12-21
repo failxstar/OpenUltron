@@ -286,6 +286,23 @@ def _startup_entries() -> list[dict[str, Any]]:
 # -- tools (called by the brain) ------------------------------------------------
 
 
+def battery_status() -> dict[str, Any]:
+    battery = psutil.sensors_battery()
+    if battery is None:
+        return {}
+    return {"battery_pct": round(battery.percent), "plugged_in": bool(battery.power_plugged),
+            "minutes_remaining": int(battery.secsleft / 60) if battery.secsleft > 0 else None}
+
+
+def _launch(target: str, label: str) -> str:
+    os.startfile(target)
+    for _ in range(8):
+        if _running(label.lower()):
+            return f"Opened {label}."
+        time.sleep(0.12)
+    return f"Windows accepted the launch request for {label}, but I couldn't verify its window."
+
+
 def run(name: str, args: dict[str, Any], said: str) -> Any:
     """Run a tool. Returns a result, or {"confirm": text, "action": ..., "args": ...}."""
     if name == "open_app":
@@ -294,22 +311,26 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         key = re.sub(
             r"^(the|my)\s+|\s+(browser|app|application|program)$", "", target.lower()
         ).strip()
+        if not key:
+            return "Which app should I open?"
         # Already open? Bring it forward rather than start one more copy each time.
         if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
             hwnd := _running(key)
         ):
             from ultron.server.desktop_control import focus
 
-            focus(hwnd)
-            return f"{target} was already open; I brought it to the front."
+            if focus(hwnd):
+                return f"{target} was already open; I brought it to the front."
+            return f"{target} is open but I couldn't focus it."
         if key in _ALIASES:
-            os.startfile(_ALIASES[key])  # noqa: S606 -- fixed allow-list target
-            return f"Opened {target}."
+            return _launch(_ALIASES[key], key)
         lnks = _start_menu_shortcuts()
-        hit = lnks.get(key) or next((p for n, p in lnks.items() if key in n), None)
+        matches = [p for n, p in lnks.items() if key in n]
+        hit = lnks.get(key) or (matches[0] if len(matches) == 1 else None)
         if hit:
-            os.startfile(str(hit))  # noqa: S606 -- a Start Menu shortcut
-            return f"Opened {hit.stem}."
+            return _launch(str(hit), hit.stem)
+        if matches:
+            return "Which app? " + ", ".join(p.stem for p in matches[:5])
         return f"I couldn't find an app called {target} in the Start Menu."
 
     if name == "open_website":
@@ -318,7 +339,8 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             return "Nothing to open."
         looks_url = "." in raw.split()[0] and " " not in raw
         if not looks_url:
-            webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}")
+            if not webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}"):
+                return "Windows couldn't start the browser."
             return f"Searching Google for {raw}."
         url = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
         host = (urlparse(url).hostname or "").lower()
@@ -329,17 +351,16 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         # Only for the bare site: "github.com/x/y" may be another page of it.
         if urlparse(url).path in ("", "/") and _switch_to_tab(base):
             return f"{host} was already open; I switched to its tab."
-        if time.monotonic() - _OPENED.get(base, -1e9) < 180 or _showing(
-            base
-        ):  # no duplicate tabs
+        if urlparse(url).path in ("", "/") and not urlparse(url).query and _showing(base):
             return (
                 f"{host} is already open in the user's browser. Use desktop_elements and "
                 "desktop_click with app 'Edge' to read or click on it."
             )
         if base.split(".")[0] in said.lower() or base in said.lower():
-            webbrowser.open(url)
+            if not webbrowser.open(url):
+                return "Windows couldn't start the browser."
             _OPENED[base] = time.monotonic()
-            return f"Opened {host}."
+            return f"Sent {host} to your browser."
         # Not named by the user: could be injected (data exfiltration via URL).
         return {
             "confirm": f"I'd like to open {host}. Say yes to open it, or cancel.",
@@ -361,6 +382,7 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
                 pass
         top = sorted(heavy.items(), key=lambda kv: -kv[1])[:6]
         return {
+            **battery_status(),
             "cpu_pct": psutil.cpu_percent(0.3),
             "ram_used_pct": mem.percent,
             "ram_free_gb": round(mem.available / 2**30, 1),
@@ -424,8 +446,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run a user-approved action prepared by run()."""
     if action == "open_url":
-        webbrowser.open(args["url"])
-        return f"Opened {urlparse(args['url']).hostname}."
+        if not webbrowser.open(args["url"]):
+            return "Windows couldn't start the browser."
+        return f"Sent {urlparse(args['url']).hostname} to your browser."
 
     if action == "close_app":
         procs = _match_processes(args["name"])

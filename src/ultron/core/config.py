@@ -1175,6 +1175,13 @@ class ServerConfig:
             "http://127.0.0.1:3000",
             "http://127.0.0.1:5173",
             "http://127.0.0.1:5174",
+            # The desktop app's HUD is served by the API itself (static build),
+            # so the page origin equals the API origin on these ports.
+            *[
+                f"http://{host}:{port}"
+                for host in ("localhost", "127.0.0.1")
+                for port in range(8000, 8010)
+            ],
             # Tauri 2 production webview origins.
             # macOS / Linux / iOS use the custom scheme; Windows /
             # Android use http(s)://tauri.localhost. All three must

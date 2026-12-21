@@ -131,3 +131,7 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# Local downloads and Android debug builds
+/.cache/
+/companion/*-debug.apk

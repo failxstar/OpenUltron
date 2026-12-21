@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MutableRefObject, type PointerEvent as RPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { StopPose } from '../lib/handPose';
 
 // Vision mode: the webcam fills the HUD like a camera viewfinder. Asking a question
 // sends that moment's frame (never a video, never saved). While Ultron drives the PC
@@ -23,11 +24,17 @@ export const IN_APP = new URLSearchParams(location.search).has('app');
 /** The current camera frame as a JPEG data URL, or null when vision mode is off. */
 export const visionFrame: { grab: () => string | null } = { grab: () => null };
 
-// The two gestures. A gesture counts once it is seen in 4 of the last 6 frames with
+// A gesture counts once it is seen in 4 of the last 6 frames with
 // score >= 0.6 from a hand close to the camera, then held for `hold` ms.
-const GESTURES: Record<string, { action: VisionGesture; label: string; done: string; hold: number; whenBusy: boolean }> = {
+type Action = VisionGesture | 'pause' | 'ack' | 'zoom';
+const GESTURES: Record<string, { action: Action; label: string; done: string; hold: number; whenBusy?: boolean }> = {
   Open_Palm: { action: 'stop', label: '✋ Hold to stop', done: 'Stopped', hold: 600, whenBusy: true },
+  Personal_Stop: { action: 'stop', label: 'Hold your stop sign', done: 'Stopped', hold: 600, whenBusy: true },
   Pointing_Up: { action: 'ask', label: '☝ Hold to ask', done: 'Looking…', hold: 900, whenBusy: false },
+  Thumb_Down: { action: 'stop', label: 'Hold to interrupt', done: 'Interrupted', hold: 600, whenBusy: true },
+  Thumb_Up: { action: 'ack', label: 'Thumbs up', done: 'Acknowledged', hold: 500, whenBusy: false },
+  Closed_Fist: { action: 'pause', label: 'Hold to pause gestures', done: 'Paused', hold: 900 },
+  Pinch: { action: 'zoom', label: 'Hold to zoom', done: 'Zoom toggled', hold: 650, whenBusy: false },
 };
 const TIPS = [4, 8, 12, 16, 20];
 
@@ -59,6 +66,11 @@ export function VisionMode({
   const [float, setFloatState] = useState<Float>('none');
   const [pip, setPip] = useState<Window | null>(null);
   const [track, setTrack] = useState(true);
+  const [moving, setMoving] = useState(false);
+  const pose = useRef<StopPose | null>(null);
+  const [samples, setSamples] = useState<number | null>(null);
+  const resetPose = () => { pose.current = null; setSamples(null); };
+  const zoom = useRef(1);
   const [trackState, setTrackState] = useState<'loading' | 'on' | 'failed'>('loading');
   const [pos, setPos] = useState({ x: 0, y: 0 });
   const gestureRef = useRef(onGesture);
@@ -109,7 +121,8 @@ export function VisionMode({
       const c = document.createElement('canvas');
       c.width = w;
       c.height = Math.round((v.videoHeight * w) / v.videoWidth);
-      c.getContext('2d')?.drawImage(v, 0, 0, c.width, c.height);
+      const z = zoom.current;
+      c.getContext('2d')?.drawImage(v, (1-z)*c.width/2, (1-z)*c.height/2, c.width*z, c.height*z);
       return c.toDataURL('image/jpeg', 0.8); // unmirrored, so text on labels reads right
     };
     return () => {
@@ -199,7 +212,11 @@ export function VisionMode({
   useEffect(() => {
     if (!track || !stream) return;
     let ready = false;
-    let waiting = false;
+    let waitingUntil = 0;
+    let latched = '';
+    let anchor: { x: number; y: number; time: number } | null = null;
+    let selection = 0;
+    const failed = setTimeout(() => setTrackState('failed'), 30000);
     let hands: Hand[] = [];
     let seenAt = 0;
     const hist: string[] = [];
@@ -221,26 +238,63 @@ export function VisionMode({
       if (d?.type === 'ready') {
         ready = true;
       } else if (d?.type === 'marks' && isHands(d.hands)) {
-        waiting = false;
+        clearTimeout(failed);
+        waitingUntil = 0;
         setTrackState('on');
+        setMoving(d.moving === true);
         // Only hands near the camera count (not someone in the background).
         const all: Hand[] = d.hands;
         hands = all.filter((h) => Math.max(...h.pts.map((p) => p[1])) - Math.min(...h.pts.map((p) => p[1])) > 0.16);
-        seenAt = performance.now();
+        const now = performance.now();
+        if (now - seenAt > 400) { hist.length = 0; hold = null; anchor = null; }
+        seenAt = now;
         const best = hands.reduce<Hand | null>((a, h) => (!a || h.score > a.score ? h : a), null);
-        hist.push(best && best.score >= 0.6 ? best.gesture : 'None');
+        let gesture = best && best.score >= 0.65 ? best.gesture : 'None';
+        const model = pose.current;
+        const learning = model && !model.trained;
+        const video = videoRef.current;
+        if (learning) {
+          hist.length = 0;
+          hold = null;
+          gesture = 'None';
+          if (hands.length === 1 && best && video?.videoHeight) {
+            model.observe(best.pts, video.videoWidth / video.videoHeight);
+            setSamples(model.count);
+            if (model.trained) cooldown = now + 1800;
+          }
+        } else if (busyRef.current && hands.length === 1 && best && video?.videoHeight &&
+                   model?.matches(best.pts, video.videoWidth / video.videoHeight)) gesture = 'Personal_Stop';
+        if (!learning && best && hands.length === 1) {
+          const p = best.pts;
+          const dist = (a: number, b: number) => Math.hypot(p[a][0]-p[b][0], p[a][1]-p[b][1]);
+          if (gesture === 'None' && dist(4, 8) < 0.27 * dist(5, 17) && dist(8, 0) > dist(5, 0)) gesture = 'Pinch';
+          const [x, y] = p[9];
+          if (gesture !== 'Open_Palm' || busyRef.current || now < cooldown) anchor = null;
+          else if (!anchor || now-anchor.time > 650) anchor = { x, y, time: now };
+          else if (Math.abs(x-anchor.x) > 0.24 && Math.abs(y-anchor.y) < 0.13 && now-anchor.time > 120) {
+            selection += x < anchor.x ? 1 : -1;
+            anchor = null;
+            cooldown = now + 850;
+            objHist.length = 0;
+          }
+        } else anchor = null;
+        hist.push(gesture);
         if (hist.length > 6) hist.shift();
+        if (latched && !hist.includes(latched)) latched = '';
         if (d.objects !== undefined && isObjs(d.objects)) {
           const objs: Obj[] = d.objects;
           // the most prominent thing in front of you: big, confident, not the whole frame
-          const top = objs
+          const candidates = objs
             .filter((o) => o.score >= 0.5 && o.box[2] * o.box[3] < 0.6)
-            .sort((a, b) => b.score * b.box[2] * b.box[3] - a.score * a.box[2] * a.box[3])[0];
+            .sort((a, b) => b.score * b.box[2] * b.box[3] - a.score * a.box[2] * a.box[3]);
+          const count = candidates.length || 1;
+          const top = candidates[((selection % count) + count) % count];
           objHist.push(top?.label ?? '');
           if (objHist.length > 3) objHist.shift();
           obj = top && objHist.filter((l) => l === top.label).length >= 2 ? top : null;
         }
       } else if (d?.type === 'error') {
+        ready = false;
         setTrackState('failed');
       }
     };
@@ -249,12 +303,11 @@ export function VisionMode({
     const send = setInterval(() => {
       const v = videoRef.current;
       const w = frameRef.current?.contentWindow;
-      if (!v?.videoWidth || !w || waiting || !ready) return;
-      waiting = true;
+      if (!v?.videoWidth || !w || performance.now() < waitingUntil || !ready) return;
+      waitingUntil = performance.now() + 1500;
       createImageBitmap(v, { resizeWidth: 640, resizeHeight: Math.round((640 * v.videoHeight) / v.videoWidth) })
         .then((bm) => w.postMessage({ frame: bm }, '*', [bm]))
-        .catch(() => (waiting = false));
-      setTimeout(() => (waiting = false), 1000); // a lost reply never stalls tracking
+        .catch(() => (waitingUntil = 0));
     }, 66);
 
     let raf = 0;
@@ -273,7 +326,7 @@ export function VisionMode({
       g.setTransform(dpr, 0, 0, dpr, 0, 0);
       g.clearRect(0, 0, cw, ch);
       // The video is object-fit: cover and mirrored (selfie view): map points the same way.
-      const k = Math.max(cw / v.videoWidth, ch / v.videoHeight);
+      const k = zoom.current * Math.max(cw / v.videoWidth, ch / v.videoHeight);
       const ox = (cw - v.videoWidth * k) / 2;
       const oy = (ch - v.videoHeight * k) / 2;
       const X = (x: number) => cw - (ox + x * v.videoWidth * k);
@@ -324,7 +377,8 @@ export function VisionMode({
       // Gestures: hold-to-confirm ring around the palm, then the action.
       const stable = Object.keys(GESTURES).find((n) => hist.filter((x) => x === n).length >= 4) ?? null;
       const spec = stable ? GESTURES[stable] : null;
-      const usable = spec && fresh && now > cooldown && spec.whenBusy === busyRef.current;
+      const usable = spec && fresh && stable !== latched && hist[hist.length-1] === stable &&
+        now > cooldown && (spec.whenBusy === undefined || spec.whenBusy === busyRef.current);
       if (!usable) hold = null;
       else if (!hold || hold.g !== stable) hold = { g: stable!, t: now };
       const palm = hands[0] && fresh ? ease('palm', [X(hands[0].pts[9][0]), Y(hands[0].pts[9][1])], 0.35) : null;
@@ -346,7 +400,12 @@ export function VisionMode({
         g.restore();
         chip(g, spec.label, palm[0], palm[1] - 60, 'center');
         if (p >= 1) {
-          gestureRef.current(spec.action);
+          latched = hold.g;
+          if (spec.action === 'pause') setTrack(false);
+          else if (spec.action === 'zoom') {
+            zoom.current = zoom.current === 1 ? 2 : 1;
+            v.style.scale = String(zoom.current);
+          } else if (spec.action !== 'ack') gestureRef.current(spec.action);
           flash = { text: spec.done, until: now + 1200 };
           cooldown = now + 2500;
           hold = null;
@@ -359,6 +418,10 @@ export function VisionMode({
     return () => {
       removeEventListener('message', onMsg);
       clearInterval(send);
+      clearTimeout(failed);
+      zoom.current = 1;
+      if (videoRef.current) videoRef.current.style.scale = '';
+      if (canvasRef.current) canvasRef.current.width = 0;
       cancelAnimationFrame(raf);
     };
   }, [track, stream]);
@@ -386,7 +449,7 @@ export function VisionMode({
         />
         <canvas ref={canvasRef} className="jv-vis-marks" aria-hidden />
         <div className="jv-vis-badge">
-          <span /> VISION · {stream ? 'camera on' : error ? 'no camera' : 'starting camera'}
+          <span /> VISION · {stream ? track && moving ? 'motion detected' : 'camera on' : error ? 'no camera' : 'starting camera'}
         </div>
         <div className="jv-vis-bar">
           {float === 'none' ? (
@@ -397,21 +460,36 @@ export function VisionMode({
             <button onClick={full}>⤢ Full screen</button>
           )}
           {float === 'none' && (
-            <button onClick={() => setTrack((t) => !t)} aria-pressed={track} title="Hand gestures and object labels">
+            <button onClick={() => { resetPose(); setTrackState('loading'); setMoving(false); setTrack((t) => !t); }} aria-pressed={track} title="Hand gestures and object labels">
               {trackLabel}
+            </button>
+          )}
+          {float === 'none' && track && trackState === 'on' && (
+            <button title="Learn one stop gesture until you exit vision. Hand measurements stay in memory."
+              onClick={() => {
+                if (pose.current) { resetPose(); return; }
+                pose.current = new StopPose();
+                setSamples(0);
+              }}>
+              {samples === null ? 'Teach stop' : samples < 15 ? `Cancel · ${samples}/15` : 'Forget stop'}
             </button>
           )}
           <button onClick={onExit}>✕ Exit vision</button>
         </div>
+        {samples !== null && samples < 15 && <p className="jv-vis-err" role="status">
+          Hold one hand still in your stop pose. Measurements stay in memory until you exit vision.
+        </p>}
         {float === 'none' && track && trackState === 'on' && (
           <div className="jv-vis-help" aria-hidden>
             <span>✋ hold while I talk: stop</span>
             <span>☝ hold: “what is this?”</span>
+            <span>Pinch: zoom · swipe: cycle objects</span>
+            <span>Fist: pause gestures · thumbs down: stop</span>
           </div>
         )}
         {error && <p className="jv-vis-err">{error}</p>}
       </div>
-      {track && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Vision tracker" hidden />}
+      {track && stream && <iframe ref={frameRef} src="/vision-tracker/index.html" sandbox="allow-scripts" title="Vision tracker" hidden />}
       {pip &&
         createPortal(
           <div className="pip">
@@ -461,7 +539,7 @@ const CSS = `
   padding:6px 12px;border-radius:999px;background:rgba(0,0,0,.55);color:#fff;font:600 11px/1 system-ui;letter-spacing:.14em}
 .jv-vis-badge span{width:8px;height:8px;border-radius:50%;background:#ff2a2a;box-shadow:0 0 10px #ff2a2a;animation:jvVisBlink 1.4s infinite}
 @keyframes jvVisBlink{50%{opacity:.35}}
-.jv-vis-bar{position:absolute;left:50%;top:112px;transform:translateX(-50%);z-index:3;display:flex;gap:8px}
+.jv-vis-bar{position:absolute;left:50%;top:112px;transform:translateX(-50%);z-index:3;display:flex;gap:8px;width:max-content;max-width:96%;flex-wrap:wrap;justify-content:center}
 .jv-vis-bar button{padding:8px 14px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(10,10,14,.7);
   color:#fff;font:600 13px system-ui;cursor:pointer;backdrop-filter:blur(6px)}
 .jv-vis-bar button:hover{border-color:var(--acc,#ff2a2a)}
@@ -480,6 +558,8 @@ const CSS = `
 .jv-vis-page .jv-vis-badge{top:8px;font-size:9px}
 .jv-vis-page .jv-vis-bar{top:auto;bottom:8px}
 .jv-vis-page .jv-vis-bar button{padding:5px 10px;font-size:11px}
+@media(max-width:500px){.jv-vis-bar button{padding:8px;font-size:12px}.jv-vis-badge{white-space:nowrap}.jv-vis-help{top:170px;bottom:auto;left:10px;pointer-events:none}}
+@media(prefers-reduced-motion:reduce){.jv-vis::after,.jv-vis-badge span,.jv-vis-help{animation:none!important}}
 `;
 
 const PIP_CSS = `

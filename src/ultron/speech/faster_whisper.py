@@ -87,10 +87,13 @@ class FasterWhisperBackend(SpeechBackend):
                 )
                 raise ImportError(self._last_error)
             compute_type = self._resolve_compute_type()
+            # Desktop speech uses installed weights without contacting a model hub.
+            options = {"local_files_only": True} if os.getenv("ULTRON_DESKTOP_SERVICE") == "1" else {}
             self._model = WhisperModel(
                 self._model_size,
                 device=self._device,
                 compute_type=compute_type,
+                **options,
             )
         self._last_error = None
         return self._model
@@ -116,14 +119,18 @@ class FasterWhisperBackend(SpeechBackend):
                 with tmp:
                     tmp.write(audio)
 
-                kwargs = {}
-                if language:
-                    kwargs["language"] = language
-                if hotwords := os.environ.get("ULTRON_STT_HOTWORDS", "").strip():
-                    kwargs["hotwords"] = hotwords  # names Whisper mishears
+                from ultron.speech.personal import hotwords, transcribe_command
 
-                segments_iter, info = model.transcribe(tmp.name, **kwargs)
-                segments_list = list(segments_iter)
+                if os.getenv("ULTRON_DESKTOP_SERVICE") == "1" and not self._model_size.endswith(".en"):
+                    segments_list, info = transcribe_command(model, tmp.name, language)
+                else:
+                    kwargs = {}
+                    if language:
+                        kwargs["language"] = language
+                    if hints := hotwords():
+                        kwargs["hotwords"] = hints
+                    segments_iter, info = model.transcribe(tmp.name, **kwargs)
+                    segments_list = list(segments_iter)
             finally:
                 try:
                     os.unlink(tmp.name)

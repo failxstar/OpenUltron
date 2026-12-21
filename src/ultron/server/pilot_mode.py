@@ -166,6 +166,10 @@ def _cursor_pos() -> tuple[int, int]:
 
 
 def set_on(on: bool) -> str:
+    from ultron.server import ultron_omni
+
+    if on and ultron_omni.offline():
+        return "Pilot is unavailable during emergency stop or Local only mode."
     STATE.update(on=on, at=time.time(), status="ready" if on else "")
     if on:
         return (
@@ -333,8 +337,11 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
 
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
     """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
-    from ultron.server import desktop_control, ultron_brain
+    from ultron.server import desktop_control, ultron_brain, ultron_omni
 
+    if ultron_omni.offline():
+        yield "Pilot is paused."
+        return
     run_tool = run_tool or ultron_brain._run_tool
     if not _RUN.acquire(blocking=False):
         yield "I'm already driving. Press Esc twice to stop me first."
@@ -392,6 +399,9 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 return
             opened = _opened_name(first[1]) if ok else ""
         for _ in range(ROUNDS):
+            if ultron_omni.offline() or not active():
+                yield finish("Pilot stopped.", "stopped")
+                return
             _status("looking")
             _cursor(state="thinking", verb="", label="looking", typed="")
             screen, opened = _screen(conv, run_tool, opened), ""
@@ -408,7 +418,13 @@ def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915 
                 },
             ]
             acted = False
+            if ultron_omni.offline() or not active():
+                yield finish("Pilot stopped.", "stopped")
+                return
             for line in _lines(_stream(msgs)):
+                if ultron_omni.offline() or not active():
+                    yield finish("Pilot stopped.", "stopped")
+                    return
                 step = parse(line)
                 if step is None:
                     continue

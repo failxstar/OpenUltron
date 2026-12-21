@@ -20,6 +20,9 @@ PITCH = os.environ.get("ULTRON_PITCH", "-12Hz")
 RATE = os.environ.get("ULTRON_RATE", "-6%")
 # Hindi (Devanagari) read by an English voice comes out mangled: it gets a Hindi voice.
 HINDI_VOICE = os.environ.get("ULTRON_HINDI_VOICE", "hi-IN-MadhurNeural")
+# Tamil (Tamil script) gets a Tamil voice; Valluvar is male, matching Ultron's tone.
+TAMIL_VOICE = os.environ.get("ULTRON_TAMIL_VOICE", "ta-IN-ValluvarNeural")
+_TAMIL_FALLBACKS = ("ta-IN-PallaviNeural",)
 # Hindi in Latin letters ("haan sir, koi aur baat") too: the model often writes it that
 # way, and the Hindi voice reads it far better (Whisper check: 0.97 vs 0.78 match).
 # ponytail: a word list, not a language model; grow it from what Ultron actually says.
@@ -38,6 +41,46 @@ def is_hindi(text: str) -> bool:
     words = re.findall(r"[a-z]+", text.lower())
     hits = sum(w in _HINGLISH for w in words)
     return hits >= 2 and hits >= 0.25 * len(words)
+
+
+# Tanglish (Tamil written in Latin letters: "enna panra", "seri", "romba nalla irukku").
+# A word list, like Hinglish; strong single words are enough to pick the Tamil voice.
+_TANGLISH = set(
+    "vanakkam nandri eppa epdi eppadi enna enna ennamo yaaru yaaru eppo enga enge inga anga "
+    "irukka irukku iruken irukom irundha irundhu irunga illa illai vendam venum venaam "
+    "pannu pannunga panren panna panniruken pannala pannanum sollu sollunga sonna solren solren "
+    "seri sari aama aamaa ok ok vaanga vanga vaada po poga polaam porean porean varen varen "
+    "romba konjam ippo inniki innaikku naalai nalaikku nalla super semma machan thala anna akka "
+    "theriyuma theriyuma puriyudha puriyala puriyuthu mudiyala mudiyum mudiyuma kudunga kudu "
+    "paaru paakalam paakalaam pesu pesalam pesuvom kelunga kelu kekuren kaekuren "
+    "enna panra panren pannu da di podu pottu vachu vachi vitta viten maaten mudinjadhu "
+    "mudinja mudiyadhu kidaikuma kidaikadhu kidaichudhu thaan dhaan la le oda oda "
+    "yenna yepdi yeppadi irukkeenga irukeenga sapadu saaptiya thoonguna ezhundhutiya "
+    "velaiya mudichitiya ready ah aagiduchu aayiduchu aachu pochu".split()
+)
+_TANGLISH_STRONG = {
+    "vanakkam", "nandri", "enna", "yenna", "epdi", "eppadi", "yepdi", "irukka",
+    "irukku", "iruken", "irukom", "irukeenga", "irukkeenga", "pannu", "pannunga",
+    "panren", "sollu", "sollunga", "vendam", "venum", "venaam", "romba", "semma",
+    "ippo", "inniki", "innaikku", "naalai", "nalaikku", "yaaru", "eppo", "enge",
+    "enga", "theriyuma", "puriyudha", "puriyala", "mudiyala", "mudiyum", "kudunga",
+    "vaanga", "paakalam", "paakalaam", "pesalam", "seri", "sari", "aama", "aamaa",
+    "illa", "illai", "machan", "sapadu", "saaptiya", "mudinjadhu", "aachu", "pochu",
+    "kekuren", "kaekuren", "kelunga", "maaten", "thaan", "dhaan",
+}
+
+
+def is_tamil(text: str) -> bool:
+    """Tamil script, or Tanglish (mostly Tamil words written in Latin letters)."""
+    if re.search("[\u0b80-\u0bff]", text):
+        return True
+    words = re.findall(r"[a-z]+", text.lower())
+    if not words:
+        return False
+    hits = sum(w in _TANGLISH for w in words)
+    if hits >= 2 and hits >= 0.25 * len(words):
+        return True
+    return any(w in _TANGLISH_STRONG for w in words) and hits >= 0.34 * len(words)
 
 
 def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
@@ -85,17 +128,28 @@ def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
     import edge_tts
     import soundfile as sf
 
+    def candidates() -> list[str]:
+        if is_tamil(text):
+            return [TAMIL_VOICE, *_TAMIL_FALLBACKS]
+        if is_hindi(text):
+            return [HINDI_VOICE]
+        return [voice or VOICE]
+
     async def grab() -> bytes:
-        buf = b""
-        async for chunk in edge_tts.Communicate(
-            text,
-            HINDI_VOICE if is_hindi(text) else voice or VOICE,
-            rate=RATE,
-            pitch=PITCH,
-        ).stream():
-            if chunk["type"] == "audio":
-                buf += chunk["data"]
-        return buf
+        last_exc: Exception | None = None
+        for name in candidates():
+            try:
+                buf = b""
+                async for chunk in edge_tts.Communicate(
+                    text, name, rate=RATE, pitch=PITCH
+                ).stream():
+                    if chunk["type"] == "audio":
+                        buf += chunk["data"]
+                if buf:
+                    return buf
+            except Exception as exc:  # a missing voice: try the next one
+                last_exc = exc
+        raise last_exc or RuntimeError("TTS returned no audio")
 
     data, sr = sf.read(io.BytesIO(asyncio.run(grab())), dtype="float32")
     return fx(data, sr), sr
@@ -126,6 +180,11 @@ if __name__ == "__main__":
         "Aaj Hyderabad mein clear sky hai, temperature 23.7°C aur feels like 24.9°C."
     )
     assert is_hindi("नमस्ते सर")
+    assert is_tamil("வணக்கம் சார், எப்படி இருக்கீங்க?")
+    assert is_tamil("Enna panra? Romba nalla irukku.")
+    assert is_tamil("seri")
+    assert not is_tamil("It's 12:26 AM. Your latest email is from GitHub.")
+    assert not is_tamil("Open my email and read the latest message to me.")
     assert not is_hindi("It's 12:26 AM. Your latest email is from GitHub.")
     assert not is_hindi("Open my email and read the latest message to me.")
     print("ultron fx ok")

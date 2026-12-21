@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
 import click
@@ -30,6 +31,8 @@ _DATA_BOUNDARY_BOOTSTRAP = (
 def _should_skip_update_check(ctx: click.Context, argv: list[str]) -> bool:
     """Return true for commands whose diagnostics should remain local-only."""
     if "--research" in argv:
+        return True
+    if ctx.invoked_subcommand == "serve" and os.getenv("ULTRON_DESKTOP_SERVICE") == "1":
         return True
     return ctx.invoked_subcommand == "scan" and "--data-boundaries" in argv
 
